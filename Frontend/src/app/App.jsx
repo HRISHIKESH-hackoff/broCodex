@@ -5,6 +5,14 @@ import { useMemo, useState, useEffect, useSyncExternalStore } from "react"
 import * as Y from "yjs"
 import { SocketIOProvider } from "y-socket.io"
 
+const LANGUAGE_OPTIONS = [
+  { value: "javascript", label: "JavaScript" },
+  { value: "typescript", label: "TypeScript" },
+  { value: "python", label: "Python" },
+  { value: "html", label: "HTML" },
+  { value: "css", label: "CSS" },
+]
+
 function getUserColor(clientId) {
   const hue = Math.round((clientId * 137.508) % 360)
   return `hsl(${hue} 78% 58%)`
@@ -20,6 +28,7 @@ function App() {
     return doc
   }, [])
   const yFiles = useMemo(() => ydoc.getMap("files"), [ ydoc ])
+  const ySettings = useMemo(() => ydoc.getMap("settings"), [ ydoc ])
   const fileListStore = useMemo(() => {
     let snapshot = Array.from(yFiles.keys())
 
@@ -36,14 +45,42 @@ function App() {
       },
     }
   }, [ yFiles ])
+  const languageStore = useMemo(() => {
+    let snapshot = ySettings.get("language") || "javascript"
+
+    return {
+      getSnapshot: () => snapshot,
+      subscribe: (callback) => {
+        const updateLanguage = () => {
+          const nextLanguage = ySettings.get("language")
+          snapshot = LANGUAGE_OPTIONS.some(option => option.value === nextLanguage)
+            ? nextLanguage
+            : "javascript"
+          callback()
+        }
+
+        ySettings.observe(updateLanguage)
+        return () => ySettings.unobserve(updateLanguage)
+      },
+    }
+  }, [ ySettings ])
   const fileNames = useSyncExternalStore(
     fileListStore.subscribe,
     fileListStore.getSnapshot,
     fileListStore.getSnapshot,
   )
+  const language = useSyncExternalStore(
+    languageStore.subscribe,
+    languageStore.getSnapshot,
+    languageStore.getSnapshot,
+  )
   const [ username, setUsername ] = useState(() => {
-    return new URLSearchParams(window.location.search).get("username") || ""
+    return (new URLSearchParams(window.location.search).get("username") || "").trim()
   })
+  const [ usernameInput, setUsernameInput ] = useState(() => {
+    return (new URLSearchParams(window.location.search).get("username") || "").trim()
+  })
+  const [ joinError, setJoinError ] = useState("")
   const [ users, setUsers ] = useState([])
   const [ textRevision, setTextRevision ] = useState(0)
   const [ selectedFileName, setSelectedFileName ] = useState(fileNames[0] ?? null)
@@ -135,11 +172,18 @@ function App() {
 
   const handleJoin = (e) => {
     e.preventDefault()
-    setUsername(e.target.username.value)
-    window.history.pushState({}, "", "?username=" + e.target.username.value)
+    const normalizedUsername = usernameInput.trim()
+    if (!normalizedUsername) {
+      setJoinError("Enter a username.")
+      return
+    }
 
-
-
+    const url = new URL(window.location.href)
+    url.searchParams.set("username", normalizedUsername)
+    window.history.pushState({}, "", `${url.pathname}${url.search}${url.hash}`)
+    setUsername(normalizedUsername)
+    setUsernameInput(normalizedUsername)
+    setJoinError("")
   }
 
   useEffect(() => {
@@ -312,8 +356,17 @@ function App() {
             placeholder="Enter your username"
             className="p-2 rounded-lg bg-gray-800 text-white"
             name="username"
+            value={usernameInput}
+            onChange={e => {
+              setUsernameInput(e.target.value)
+              setJoinError("")
+            }}
+            aria-invalid={Boolean(joinError)}
+            aria-describedby={joinError ? "join-error" : undefined}
           />
+          {joinError && <p id="join-error" role="alert" className="text-red-400">{joinError}</p>}
           <button
+            type="submit"
             className="p-2 rounded-lg bg-amber-50 text-gray-950 font-bold"
           >
             Join
@@ -391,14 +444,31 @@ function App() {
 
       </aside>
       <section
-        className="w-3/4 bg-neutral-800 rounded-lg overflow-hidden">
-        <Editor
-          height="100%"
-          defaultLanguage="javascript"
-          defaultValue=""
-          theme="vs-dark"
-          onMount={handleMount}
-        />
+        className="h-full w-3/4 bg-neutral-800 rounded-lg overflow-hidden flex flex-col">
+        <header className="flex items-center justify-between gap-4 p-3 border-b border-gray-700">
+          <h2 className="font-semibold text-white">Editor</h2>
+          <label className="flex items-center gap-2 text-sm text-white">
+            Language
+            <select
+              value={language}
+              onChange={e => ySettings.set("language", e.target.value)}
+              className="rounded bg-gray-700 px-3 py-2 text-white"
+            >
+              {LANGUAGE_OPTIONS.map(option => (
+                <option key={option.value} value={option.value}>{option.label}</option>
+              ))}
+            </select>
+          </label>
+        </header>
+        <div className="min-h-0 flex-1">
+          <Editor
+            height="100%"
+            language={language}
+            defaultValue=""
+            theme="vs-dark"
+            onMount={handleMount}
+          />
+        </div>
         <style>{users.map(user => {
           const translucentColor = user.color.replace(")", " / 0.28)")
           return `
