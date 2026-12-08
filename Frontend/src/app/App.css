@@ -1,1 +1,21 @@
-@import "tailwindcss"
+@import "tailwindcss";
+
+.yRemoteSelection {
+  border-radius: 2px;
+}
+
+.yRemoteSelectionHead {
+  border-left: 2px solid currentColor;
+  box-sizing: border-box;
+  margin-left: -1px;
+  position: relative;
+}
+
+.yRemoteSelectionHead::after {
+  border: 3px solid currentColor;
+  border-radius: 50%;
+  content: "";
+  left: -4px;
+  position: absolute;
+  top: -4px;
+}

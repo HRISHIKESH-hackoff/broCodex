@@ -5,9 +5,15 @@ import { useMemo, useState, useEffect, useSyncExternalStore } from "react"
 import * as Y from "yjs"
 import { SocketIOProvider } from "y-socket.io"
 
+function getUserColor(clientId) {
+  const hue = Math.round((clientId * 137.508) % 360)
+  return `hsl(${hue} 78% 58%)`
+}
+
 function App() {
 
   const [ editor, setEditor ] = useState(null)
+  const [ awareness, setAwareness ] = useState(null)
   const ydoc = useMemo(() => {
     const doc = new Y.Doc()
     doc.getMap("files").set("untitled.js", new Y.Text())
@@ -39,12 +45,19 @@ function App() {
     return new URLSearchParams(window.location.search).get("username") || ""
   })
   const [ users, setUsers ] = useState([])
+  const [ textRevision, setTextRevision ] = useState(0)
   const [ selectedFileName, setSelectedFileName ] = useState(fileNames[0] ?? null)
   const [ newFileName, setNewFileName ] = useState("")
   const activeFileName = fileNames.includes(selectedFileName)
     ? selectedFileName
     : fileNames[0] ?? null
   const activeFileText = activeFileName ? yFiles.get(activeFileName) : null
+
+  useEffect(() => {
+    const handleTextChange = () => setTextRevision(revision => revision + 1)
+    yFiles.observeDeep(handleTextChange)
+    return () => yFiles.unobserveDeep(handleTextChange)
+  }, [ yFiles ])
 
   const handleMount = (editor) => {
     setEditor(editor)
@@ -104,6 +117,22 @@ function App() {
     yFiles.delete(fileName)
   }
 
+  const getCursorStatus = (user) => {
+    const selection = user.selection
+    const fileText = selection && yFiles.get(selection.fileName)
+    if (!(fileText instanceof Y.Text) || !selection.head) {
+      return "No cursor"
+    }
+
+    const head = Y.createAbsolutePositionFromRelativePosition(selection.head, ydoc)
+    if (!head || head.type !== fileText) {
+      return `${selection.fileName} · cursor`
+    }
+
+    const line = fileText.toString().slice(0, head.index).split("\n").length
+    return `${selection.fileName}:${line}`
+  }
+
   const handleJoin = (e) => {
     e.preventDefault()
     setUsername(e.target.username.value)
@@ -114,45 +143,163 @@ function App() {
   }
 
   useEffect(() => {
-
-    console.log(username)
-
-    if (username) {
-
-      const provider = new SocketIOProvider("/", "monaco", ydoc, {
-        autoConnect: true,
-      })
-
-      provider.awareness.setLocalStateField("user", { username })
-
-
-      const states = Array.from(provider.awareness.getStates().values())
-
-      console.log(states)
-
-      setUsers(states.filter(state => state.user && state.user.username).map(state => state.user))
-
-      provider.awareness.on("change", () => {
-        const states = Array.from(provider.awareness.getStates().values())
-        setUsers(states.filter(state => state.user && state.user.username).map(state => state.user))
-      })
-
-      function handleBeforeUnload() {
-        provider.awareness.setLocalStateField("user", null)
-      }
-
-      window.addEventListener("beforeunload", handleBeforeUnload)
-
-
-      return () => {
-        provider.disconnect()
-        window.removeEventListener("beforeunload", handleBeforeUnload)
-      }
+    if (!username) {
+      return
     }
-  }, [
-    username,
-    ydoc,
-  ])
+
+    const provider = new SocketIOProvider("/", "monaco", ydoc, {
+      autoConnect: true,
+    })
+    const providerAwareness = provider.awareness
+    providerAwareness.setLocalStateField("user", {
+      username,
+      color: getUserColor(ydoc.clientID),
+    })
+    setAwareness(providerAwareness)
+
+    const updateUsers = () => {
+      const connectedUsers = Array.from(providerAwareness.getStates().entries())
+        .map(([ clientId, state ]) => {
+          if (!state.user || !state.user.username) {
+            return null
+          }
+
+          const color = typeof state.user.color === "string" &&
+            /^hsl\(\d{1,3} 78% 58%\)$/.test(state.user.color)
+            ? state.user.color
+            : getUserColor(clientId)
+
+          return {
+            clientId,
+            username: state.user.username,
+            color,
+            selection: state.selection,
+          }
+        })
+        .filter(Boolean)
+
+      setUsers(connectedUsers)
+    }
+    providerAwareness.on("change", updateUsers)
+    updateUsers()
+
+    function handleBeforeUnload() {
+      providerAwareness.setLocalStateField("selection", null)
+      providerAwareness.setLocalStateField("user", null)
+    }
+
+    window.addEventListener("beforeunload", handleBeforeUnload)
+
+    return () => {
+      providerAwareness.off("change", updateUsers)
+      provider.disconnect()
+      window.removeEventListener("beforeunload", handleBeforeUnload)
+    }
+  }, [ username, ydoc ])
+
+  useEffect(() => {
+    if (!editor || !awareness) {
+      return
+    }
+
+    const model = editor.getModel()
+    const updateLocalSelection = () => {
+      if (!model || !activeFileName || !(activeFileText instanceof Y.Text)) {
+        awareness.setLocalStateField("selection", null)
+        return
+      }
+
+      const selection = editor.getSelection()
+      if (!selection) {
+        return
+      }
+
+      const startOffset = model.getOffsetAt(selection.getStartPosition())
+      const endOffset = model.getOffsetAt(selection.getEndPosition())
+      const cursorPosition = editor.getPosition()
+      if (!cursorPosition) {
+        return
+      }
+
+      const head = model.getOffsetAt(cursorPosition)
+      const anchor = head === startOffset ? endOffset : startOffset
+      awareness.setLocalStateField("selection", {
+        fileName: activeFileName,
+        anchor: Y.createRelativePositionFromTypeIndex(activeFileText, anchor),
+        head: Y.createRelativePositionFromTypeIndex(activeFileText, head),
+      })
+    }
+
+    updateLocalSelection()
+    if (!model) {
+      return
+    }
+
+    const selectionListener = editor.onDidChangeCursorSelection(updateLocalSelection)
+    return () => selectionListener.dispose()
+  }, [ activeFileName, activeFileText, awareness, editor ])
+
+  useEffect(() => {
+    if (
+      !editor ||
+      !activeFileName ||
+      !(activeFileText instanceof Y.Text)
+    ) {
+      return
+    }
+
+    const model = editor.getModel()
+    if (!model) {
+      return
+    }
+
+    const decorations = []
+    users.forEach(user => {
+      const selection = user.selection
+      if (
+        user.clientId === ydoc.clientID ||
+        !selection ||
+        selection.fileName !== activeFileName ||
+        !selection.anchor ||
+        !selection.head
+      ) {
+        return
+      }
+
+      const anchor = Y.createAbsolutePositionFromRelativePosition(selection.anchor, ydoc)
+      const head = Y.createAbsolutePositionFromRelativePosition(selection.head, ydoc)
+      if (
+        !anchor ||
+        !head ||
+        anchor.type !== activeFileText ||
+        head.type !== activeFileText
+      ) {
+        return
+      }
+
+      const start = model.getPositionAt(Math.min(anchor.index, head.index))
+      const end = model.getPositionAt(Math.max(anchor.index, head.index))
+      const headIsAfterAnchor = head.index >= anchor.index
+      const cursorClass = `yRemoteSelectionHead yRemoteSelectionHead-${user.clientId}`
+
+      decorations.push({
+        range: {
+          startLineNumber: start.lineNumber,
+          startColumn: start.column,
+          endLineNumber: end.lineNumber,
+          endColumn: end.column,
+        },
+        options: {
+          className: `yRemoteSelection yRemoteSelection-${user.clientId}`,
+          afterContentClassName: headIsAfterAnchor ? cursorClass : undefined,
+          beforeContentClassName: headIsAfterAnchor ? undefined : cursorClass,
+        },
+      })
+    })
+
+    const decorationIds = editor.deltaDecorations([], decorations)
+    return () => editor.deltaDecorations(decorationIds, [])
+  }, [ activeFileName, activeFileText, editor, textRevision, users, ydoc ])
 
   if (!username) {
     return (
@@ -229,9 +376,15 @@ function App() {
         </ul>
         <h2 className="text-2xl font-bold p-4 border-b border-gray-300">Users</h2>
         <ul className="p-4">
-          {users.map((user, index) => (
-            <li key={index} className="p-2 bg-gray-800 text-white rounded mb-2">
-              {user.username}
+          {users.map(user => (
+            <li key={user.clientId} className="flex items-center gap-2 p-2 bg-gray-800 text-white rounded mb-2">
+              <span
+                className="h-3 w-3 shrink-0 rounded-full"
+                style={{ backgroundColor: user.color }}
+                aria-hidden="true"
+              />
+              <span className="min-w-0 flex-1 truncate">{user.username}</span>
+              <span className="shrink-0 text-xs text-gray-300">{getCursorStatus(user)}</span>
             </li>
           ))}
         </ul>
@@ -246,6 +399,17 @@ function App() {
           theme="vs-dark"
           onMount={handleMount}
         />
+        <style>{users.map(user => {
+          const translucentColor = user.color.replace(")", " / 0.28)")
+          return `
+            .yRemoteSelection-${user.clientId} {
+              background-color: ${translucentColor};
+            }
+            .yRemoteSelectionHead-${user.clientId} {
+              color: ${user.color};
+            }
+          `
+        }).join("\n")}</style>
       </section>
 
     </main>
